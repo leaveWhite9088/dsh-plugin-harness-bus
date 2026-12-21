@@ -16,7 +16,7 @@ on:
         type: boolean
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.client_payload.version || inputs.version || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.client_payload.version || github.event.inputs.version || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -27,8 +27,8 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     env:
-      RAW_VERSION: ${{ github.event.client_payload.version || inputs.version }}
-      ENABLE_NPM: ${{ (vars.ENABLE_NPM_PUBLISH == 'true' || inputs.publish_npm == true) && 'true' || 'false' }}
+      RAW_VERSION: ${{ github.event.client_payload.version || github.event.inputs.version }}
+      ENABLE_NPM: ${{ (vars.ENABLE_NPM_PUBLISH == 'true' || github.event.inputs.publish_npm == 'true') && 'true' || 'false' }}
       MAIN_PKG: '@leavewhite9088/harness-bus'
       PLUGIN_PKG: '@leavewhite9088/dsh-plugin-harness-bus'
     steps:
@@ -131,19 +131,26 @@ jobs:
           if gh release view "${TARGET_TAG}" >/dev/null 2>&1; then
             echo "GitHub Release ${TARGET_TAG} already exists; skipping."
           else
-            gh release create "${TARGET_TAG}" \
-              --title "${TARGET_TAG}" \
-              --notes "Synced with [**@leavewhite9088/harness-bus@${TARGET_VER}**](https://github.com/leaveWhite9088/harness-bus/releases/tag/${TARGET_TAG}).
-
-Install via GitHub:
-\`\`\`bash
-dsh plugin --profile web add github:leaveWhite9088/dsh-plugin-harness-bus
-\`\`\`
-
-Install via npm:
-\`\`\`bash
-dsh plugin --profile web add @leavewhite9088/dsh-plugin-harness-bus
-\`\`\`"
+            node --input-type=module - <<'EOF'
+          import { writeFileSync } from 'node:fs';
+          const ver = process.env.TARGET_VER;
+          const tag = process.env.TARGET_TAG;
+          const notes = [
+            `Synced with [**@leavewhite9088/harness-bus@${ver}**](https://github.com/leaveWhite9088/harness-bus/releases/tag/${tag}).`,
+            '',
+            'Install via GitHub:',
+            '```bash',
+            'dsh plugin --profile web add github:leaveWhite9088/dsh-plugin-harness-bus',
+            '```',
+            '',
+            'Install via npm:',
+            '```bash',
+            'dsh plugin --profile web add @leavewhite9088/dsh-plugin-harness-bus',
+            '```',
+          ].join('\n');
+          writeFileSync('/tmp/dsh-plugin-release-notes.md', `${notes}\n`, 'utf8');
+          EOF
+            gh release create "${TARGET_TAG}" --title "${TARGET_TAG}" --notes-file /tmp/dsh-plugin-release-notes.md
           fi
 
       - name: Check npm publish toggle and idempotency

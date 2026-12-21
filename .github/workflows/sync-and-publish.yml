@@ -62,18 +62,26 @@ jobs:
           node --input-type=module - <<'EOF'
           const pkg = process.env.MAIN_PKG;
           const ver = process.env.TARGET_VER;
-          const url = `https://registry.npmjs.org/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}`;
-          for (let attempt = 1; attempt <= 12; attempt += 1) {
-            const res = await fetch(url);
+          const url = `https://registry.npmjs.org/${encodeURIComponent(pkg)}`;
+          for (let attempt = 1; attempt <= 18; attempt += 1) {
+            const res = await fetch(url, {
+              headers: {
+                accept: 'application/vnd.npm.install-v1+json',
+                'cache-control': 'no-cache',
+              },
+            });
             if (res.status === 200) {
-              console.log(`Confirmed ${pkg}@${ver} is available on npm.`);
-              process.exit(0);
+              const data = await res.json();
+              if (data?.versions && Object.prototype.hasOwnProperty.call(data.versions, ver)) {
+                console.log(`Confirmed ${pkg}@${ver} is visible in npm install packument.`);
+                process.exit(0);
+              }
             }
-            if (attempt < 12) {
-              console.log(`Waiting for ${pkg}@${ver} on npm (attempt ${attempt}/12, HTTP ${res.status})...`);
+            if (attempt < 18) {
+              console.log(`Waiting for ${pkg}@${ver} in npm packument (attempt ${attempt}/18, HTTP ${res.status})...`);
               await new Promise((r) => setTimeout(r, 5000));
             } else {
-              throw new Error(`${pkg}@${ver} not found on npm after waiting (last HTTP ${res.status})`);
+              throw new Error(`${pkg}@${ver} not visible in npm packument after waiting (last HTTP ${res.status})`);
             }
           }
           EOF
@@ -103,7 +111,17 @@ jobs:
 
       - name: Install synced dependency and run smoke tests
         run: |
-          npm install --no-package-lock --no-audit --no-fund --ignore-scripts
+          for attempt in 1 2 3 4 5 6; do
+            if npm install --prefer-online --no-package-lock --no-audit --no-fund --ignore-scripts --registry=https://registry.npmjs.org; then
+              break
+            fi
+            if [ "$attempt" -eq 6 ]; then
+              echo "npm install failed after 6 attempts"
+              exit 1
+            fi
+            echo "npm install attempt ${attempt}/6 failed (likely CDN cache lag); retrying in 10s..."
+            sleep 10
+          done
           npm test
 
       - name: Commit, tag, and create GitHub Release

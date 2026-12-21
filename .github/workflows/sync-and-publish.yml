@@ -1,0 +1,191 @@
+name: Sync & Publish DSH Plugin
+
+on:
+  repository_dispatch:
+    types: [harness-bus-release]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Target @leavewhite9088/harness-bus version (e.g. 0.2.13)'
+        required: true
+        type: string
+      publish_npm:
+        description: 'Attempt npm OIDC publish even if ENABLE_NPM_PUBLISH variable is unset'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.client_payload.version || inputs.version || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      RAW_VERSION: ${{ github.event.client_payload.version || inputs.version }}
+      ENABLE_NPM: ${{ (vars.ENABLE_NPM_PUBLISH == 'true' || inputs.publish_npm == true) && 'true' || 'false' }}
+      MAIN_PKG: '@leavewhite9088/harness-bus'
+      PLUGIN_PKG: '@leavewhite9088/dsh-plugin-harness-bus'
+    steps:
+      - name: Validate target version
+        id: target
+        run: |
+          VER="${RAW_VERSION#v}"
+          if ! echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Invalid target version '$RAW_VERSION': expected stable semver like 0.2.13"
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "Syncing DSH plugin to $VER"
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Confirm main package version exists on npm
+        env:
+          TARGET_VER: ${{ steps.target.outputs.version }}
+        run: |
+          node --input-type=module - <<'EOF'
+          const pkg = process.env.MAIN_PKG;
+          const ver = process.env.TARGET_VER;
+          const url = `https://registry.npmjs.org/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}`;
+          for (let attempt = 1; attempt <= 12; attempt += 1) {
+            const res = await fetch(url);
+            if (res.status === 200) {
+              console.log(`Confirmed ${pkg}@${ver} is available on npm.`);
+              process.exit(0);
+            }
+            if (attempt < 12) {
+              console.log(`Waiting for ${pkg}@${ver} on npm (attempt ${attempt}/12, HTTP ${res.status})...`);
+              await new Promise((r) => setTimeout(r, 5000));
+            } else {
+              throw new Error(`${pkg}@${ver} not found on npm after waiting (last HTTP ${res.status})`);
+            }
+          }
+          EOF
+
+      - name: Sync package.json version and main dependency
+        id: bump
+        env:
+          TARGET_VER: ${{ steps.target.outputs.version }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+          const ver = process.env.TARGET_VER;
+          const mainPkg = process.env.MAIN_PKG;
+          const raw = readFileSync('package.json', 'utf8');
+          const pkg = JSON.parse(raw);
+          const changed = pkg.version !== ver || pkg.dependencies?.[mainPkg] !== ver;
+          pkg.version = ver;
+          pkg.dependencies = { ...(pkg.dependencies ?? {}), [mainPkg]: ver };
+          if (changed) {
+            writeFileSync('package.json', `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+            console.log(`Updated package.json to ${ver} (${mainPkg}@${ver})`);
+          } else {
+            console.log(`package.json is already at ${ver}`);
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, `changed=${changed}\n`);
+          EOF
+
+      - name: Install synced dependency and run smoke tests
+        run: |
+          npm install --no-package-lock --no-audit --no-fund --ignore-scripts
+          npm test
+
+      - name: Commit, tag, and create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_VER: ${{ steps.target.outputs.version }}
+          TARGET_TAG: ${{ steps.target.outputs.tag }}
+          CHANGED: ${{ steps.bump.outputs.changed }}
+        run: |
+          if [ "$CHANGED" = "true" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package.json
+            git commit -m "chore(release): sync to @leavewhite9088/harness-bus@${TARGET_VER}"
+            git push origin HEAD:main
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/${TARGET_TAG}" >/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TARGET_TAG}" -m "Harness Bus DSH Plugin ${TARGET_TAG} (synced with @leavewhite9088/harness-bus@${TARGET_VER})"
+            git push origin "${TARGET_TAG}"
+          fi
+
+          if gh release view "${TARGET_TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release ${TARGET_TAG} already exists; skipping."
+          else
+            gh release create "${TARGET_TAG}" \
+              --title "${TARGET_TAG}" \
+              --notes "Synced with [**@leavewhite9088/harness-bus@${TARGET_VER}**](https://github.com/leaveWhite9088/harness-bus/releases/tag/${TARGET_TAG}).
+
+Install via GitHub:
+\`\`\`bash
+dsh plugin --profile web add github:leaveWhite9088/dsh-plugin-harness-bus
+\`\`\`
+
+Install via npm:
+\`\`\`bash
+dsh plugin --profile web add @leavewhite9088/dsh-plugin-harness-bus
+\`\`\`"
+          fi
+
+      - name: Check npm publish toggle and idempotency
+        id: npmcheck
+        env:
+          TARGET_VER: ${{ steps.target.outputs.version }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import { appendFileSync } from 'node:fs';
+          const summary = process.env.GITHUB_STEP_SUMMARY;
+          const pkg = process.env.PLUGIN_PKG;
+          const ver = process.env.TARGET_VER;
+          if (process.env.ENABLE_NPM !== 'true') {
+            const msg = `Skipped npm publish for ${pkg}@${ver}: set repository variable ENABLE_NPM_PUBLISH=true after binding npm OIDC Trusted Publisher for sync-and-publish.yml.`;
+            console.log(msg);
+            if (summary) appendFileSync(summary, `### npm Publish Skipped\n\n${msg}\n`);
+            appendFileSync(process.env.GITHUB_OUTPUT, 'should_publish=false\n');
+            process.exit(0);
+          }
+          const url = `https://registry.npmjs.org/${encodeURIComponent(pkg)}`;
+          const res = await fetch(url, { headers: { accept: 'application/vnd.npm.install-v1+json' } });
+          let already = false;
+          if (res.status === 200) {
+            const data = await res.json();
+            already = Boolean(data?.versions && Object.prototype.hasOwnProperty.call(data.versions, ver));
+          } else if (res.status !== 404) {
+            throw new Error(`Unexpected npm registry status ${res.status} for ${pkg}`);
+          }
+          if (already) {
+            const msg = `Skipped npm publish: ${pkg}@${ver} is already published on npm.`;
+            console.log(msg);
+            if (summary) appendFileSync(summary, `### npm Publish Skipped (Idempotent)\n\n${msg}\n`);
+            appendFileSync(process.env.GITHUB_OUTPUT, 'should_publish=false\n');
+          } else {
+            appendFileSync(process.env.GITHUB_OUTPUT, 'should_publish=true\n');
+          }
+          EOF
+
+      - name: Upgrade npm CLI for OIDC Trusted Publishing
+        if: steps.npmcheck.outputs.should_publish == 'true'
+        run: npm install -g npm@latest
+
+      - name: Publish @leavewhite9088/dsh-plugin-harness-bus to npm via Trusted Publishing
+        if: steps.npmcheck.outputs.should_publish == 'true'
+        run: npm publish --provenance --access public --registry=https://registry.npmjs.org

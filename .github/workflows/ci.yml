@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Install dependencies (no lifecycle scripts)
+        run: npm install --no-package-lock --no-audit --no-fund --ignore-scripts
+      - name: Run smoke tests
+        run: npm test

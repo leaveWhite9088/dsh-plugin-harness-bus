@@ -1,4 +1,14 @@
-# Harness Bus — DeepSeek Harness Plugin
+# Harness Bus — DeepSeek Harness Plugin (Moved to Main Repository)
+
+> **Notice / 迁移说明**：本插件源码已收编至主仓库统一维护：**https://github.com/leaveWhite9088/harness-bus/tree/main/integrations/dsh**（本仓库已归档为只读）。
+>
+> npm 包名保持不变：`@leavewhite9088/dsh-plugin-harness-bus`，后续新版本将直接由主仓库发布，原有安装方式继续有效：
+>
+> ```bash
+> dsh plugin --profile web add @leavewhite9088/dsh-plugin-harness-bus
+> ```
+
+---
 
 [中文](#中文说明) | [English](#english)
 
